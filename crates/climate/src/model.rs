@@ -178,6 +178,9 @@ pub struct Tuning {
     pub albedo_ice: f64,
     /// Heat transport strength D on the unit sphere, W/m²/K.
     pub diffusion: f64,
+    /// Storm wind speed per unit of thermal wind (see
+    /// `Atmosphere::storm_speed`).
+    pub storminess: f64,
 }
 
 /// Tuned against today's world: see check.rs (`tune` test) for the
@@ -185,8 +188,9 @@ pub struct Tuning {
 pub const TUNED: Tuning = Tuning {
     albedo_a0: 0.33,
     albedo_a2: 0.075,
-    albedo_ice: 0.84,
-    diffusion: 0.2,
+    albedo_ice: 0.76,
+    diffusion: 0.15,
+    storminess: 0.425,
 };
 
 /// Length of the averaging used for "recent climate": an exponentially
@@ -244,6 +248,17 @@ pub struct Climate {
     facts: Vec<CellFacts>,
     /// Share of each 440 km cell that is sea (open or iced).
     coarse_sea_share: Vec<f64>,
+    /// Cells that are all sea need nothing of their own from the
+    /// temperature step while they are open water: their sums per 440 km
+    /// cell are kept ready (area share; sunlight absorbed per month at
+    /// their free albedo, W/m²; overturning heat, W/m²). The step visits
+    /// only the other cells and the all-sea cells that are iced over.
+    plain_sea: Vec<bool>,
+    mixed_cells: Vec<u32>,
+    iced_sea_cells: Vec<u32>,
+    plain_w: Vec<f64>,
+    plain_absorbed: Vec<[f64; 12]>,
+    plain_ot: Vec<f64>,
     /// Ice-free planetary albedo per cell (depends only on latitude).
     free_albedo: Vec<f64>,
     /// Row of the sunshine table for each cell.
@@ -265,7 +280,9 @@ pub struct Climate {
     solver: Solver,
     sunshine: MonthlySunshine,
     /// Monthly means of the current year, °C.
-    this_year: Vec<[f32; 12]>,
+    /// Month by month (12 lists of cells), so writing one month is one
+    /// straight pass through memory.
+    this_year: Vec<Vec<f32>>,
     /// Recent-climate monthly means (30-year weighted), °C.
     normal: Vec<[f32; 12]>,
     years: u32,
@@ -297,11 +314,6 @@ pub struct Climate {
     pub enso_events: Vec<EnsoEvent>,
     /// The widest basin's anomaly each month since the start, °C.
     pub enso_history: Vec<f32>,
-    /// Each climate cell's rain this month and the two before, and the
-    /// normal for those months, mm (where strong El Niño years bring
-    /// drought and floods).
-    rain_recent: [Vec<f32>; 3],
-    normal_recent: [Vec<f32>; 3],
     /// Climate cell centres (lat, lon), degrees.
     cell_lat_lon: Vec<(f64, f64)>,
     /// Largest height step from each climate cell to a neighbour, m.
@@ -340,16 +352,22 @@ pub struct Climate {
     pt_factor: Table,
     positive_degrees: Table,
     /// Seconds spent so far in winds, temperature and water (profiling).
-    pub timing: [f64; 3],
+    /// Seconds spent per part (winds, temperature, rain and snow,
+    /// monthly bookkeeping, yearly wrap-up), for the speed profile.
+    pub timing: [f64; 5],
     /// Water in the soil (mm) and lying snow (mm of water) per climate cell.
     soil_mm: Vec<f64>,
     snow_mm: Vec<f64>,
     /// Rain and snowfall this month, mm, per climate cell.
     precip_mm: Vec<f64>,
-    this_year_p: Vec<[f32; 12]>,
+    /// Month by month (12 lists of cells), so writing one month is one
+    /// straight pass through memory.
+    this_year_p: Vec<Vec<f32>>,
     normal_p: Vec<[f32; 12]>,
     normal_snow: Vec<[f32; 12]>,
-    this_year_snow: Vec<[f32; 12]>,
+    /// Month by month (12 lists of cells), so writing one month is one
+    /// straight pass through memory.
+    this_year_snow: Vec<Vec<f32>>,
     window_sum_p: Vec<[f64; 12]>,
     // Coarse-grid work arrays.
     co_t: Vec<f64>,
@@ -418,7 +436,9 @@ impl Climate {
             .iter()
             .map(|&v| if v < SEA_FREEZING_C { 1.0 } else { 0.0 })
             .collect();
-        let atmosphere = Atmosphere::new(climate_grid, &elev, TRANSPORT_LEVEL, atmosphere_tuning);
+        let mut atmosphere =
+            Atmosphere::new(climate_grid, &elev, TRANSPORT_LEVEL, atmosphere_tuning);
+        atmosphere.storminess = tuning.storminess;
         let co_start = {
             let mut v = vec![0.0; atmosphere.len()];
             for (i, &p) in atmosphere.parent.iter().enumerate() {
@@ -451,8 +471,6 @@ impl Climate {
             eruptions: Vec::new(),
             enso_events: Vec::new(),
             enso_history: Vec::new(),
-            rain_recent: [vec![0.0; n], vec![0.0; n], vec![0.0; n]],
-            normal_recent: [vec![0.0; n], vec![0.0; n], vec![0.0; n]],
             cell_lat_lon: climate_grid
                 .centers
                 .iter()
@@ -476,14 +494,14 @@ impl Climate {
             pt_factor: Table::new(priestley_taylor_factor),
             snow_share: Table::new(|t| 0.5 * erfc(t / (DAILY_SPREAD_C * std::f64::consts::SQRT_2))),
             positive_degrees: Table::new(positive_degrees),
-            timing: [0.0; 3],
+            timing: [0.0; 5],
             soil_mm: vec![SOIL_CAPACITY_MM * SOIL_FULL_RATE_SHARE; n],
             snow_mm: vec![0.0; n],
             precip_mm: vec![0.0; n],
-            this_year_p: vec![[0.0; 12]; n],
+            this_year_p: vec![vec![0.0; n]; 12],
             normal_p: vec![[0.0; 12]; n],
             normal_snow: vec![[0.0; 12]; n],
-            this_year_snow: vec![[0.0; 12]; n],
+            this_year_snow: vec![vec![0.0; n]; 12],
             window_sum_p: vec![[0.0; 12]; n],
             co_t: vec![0.0; nc],
             co_sea: vec![0.0; nc],
@@ -493,6 +511,12 @@ impl Climate {
             n,
             facts: Vec::new(),
             coarse_sea_share: Vec::new(),
+            plain_sea: Vec::new(),
+            mixed_cells: Vec::new(),
+            iced_sea_cells: Vec::new(),
+            plain_w: Vec::new(),
+            plain_absorbed: Vec::new(),
+            plain_ot: Vec::new(),
             free_albedo,
             sun_row,
             sea_ice_m,
@@ -506,7 +530,7 @@ impl Climate {
             t: t_start,
             solver: Solver::new(climate_grid),
             sunshine,
-            this_year: vec![[0.0; 12]; n],
+            this_year: vec![vec![0.0; n]; 12],
             normal: vec![[0.0; 12]; n],
             years: 0,
             global_history: Vec::new(),
@@ -541,12 +565,67 @@ impl Climate {
             share[f.parent as usize] += f.weight * f.shares[2];
         }
         self.coarse_sea_share = share;
+        let nc = self.atmosphere.len();
+        self.plain_sea = (0..self.n)
+            .map(|i| {
+                let s = self.facts[i].shares;
+                s[0] <= 0.0 && s[1] <= 0.0 && s[2] > 0.0
+            })
+            .collect();
+        self.mixed_cells = (0..self.n as u32)
+            .filter(|&i| !self.plain_sea[i as usize])
+            .collect();
+        self.iced_sea_cells = (0..self.n as u32)
+            .filter(|&i| self.plain_sea[i as usize] && self.sea_ice_m[i as usize] > 0.0)
+            .collect();
+        self.plain_w = vec![0.0; nc];
+        for (i, f) in self.facts.iter().enumerate() {
+            if self.is_plain_sea(i) {
+                self.plain_w[f.parent as usize] += f.weight;
+            }
+        }
+        self.plain_ot = vec![0.0; nc];
+        self.rebuild_plain_sunshine();
+    }
+
+    fn is_plain_sea(&self, i: usize) -> bool {
+        self.plain_sea[i]
+    }
+
+    /// Sunlight absorbed by the all-sea cells as open water, per month
+    /// (call again when the orbit changes).
+    fn rebuild_plain_sunshine(&mut self) {
+        let nc = self.atmosphere.len();
+        let mut out = vec![[0.0; 12]; nc];
+        for (i, f) in self.facts.iter().enumerate() {
+            if self.is_plain_sea(i) {
+                let row = &self.sunshine.table[f.sun_row as usize];
+                for m in 0..12 {
+                    out[f.parent as usize][m] +=
+                        f.weight * f.shares[2] * (1.0 - f.free_albedo) * row[m] as f64;
+                }
+            }
+        }
+        self.plain_absorbed = out;
+    }
+
+    /// Overturning heat into the all-sea cells (call when it changes).
+    fn rebuild_plain_overturning(&mut self) {
+        self.plain_ot.iter_mut().for_each(|v| *v = 0.0);
+        for (i, f) in self.facts.iter().enumerate() {
+            if self.is_plain_sea(i) {
+                self.plain_ot[f.parent as usize] += f.weight * self.overturning_heat[i];
+            }
+        }
     }
 
     /// Updates the sunshine table for a new orbit (call every century or so;
     /// the orbit changes by well under 1% per century).
     pub fn set_orbit(&mut self, orbit: &Orbit) {
         self.sunshine = MonthlySunshine::new(orbit, SOLAR_CONSTANT, &month_days());
+        if !self.facts.is_empty() {
+            self.rebuild_plain_sunshine();
+        }
     }
 
     /// Averages each month over the years `first..=last` (inclusive) for
@@ -640,14 +719,21 @@ impl Climate {
     /// above normal, in mm: ((lat, lon, % of normal), (lat, lon, % of
     /// normal)). Only cells that are mostly land count.
     pub fn rain_extremes(&self) -> Option<(RainPlace, RainPlace)> {
+        // This month and the two before are still in this year's record
+        // (a month's slot is only overwritten a year later).
+        let months = [0, 11, 10].map(|k| (self.last_month + k) % 12);
+        let sums = |i: usize| -> (f32, f32) {
+            months.iter().fold((0.0, 0.0), |(r, n), &m| {
+                (r + self.this_year_p[m][i], n + self.normal_p[i][m])
+            })
+        };
         let mut dry: Option<(usize, f32)> = None;
         let mut wet: Option<(usize, f32)> = None;
         for i in 0..self.n {
             if self.land[i] < 0.5 {
                 continue;
             }
-            let r: f32 = (0..3).map(|k| self.rain_recent[k][i]).sum();
-            let nrm: f32 = (0..3).map(|k| self.normal_recent[k][i]).sum();
+            let (r, nrm) = sums(i);
             let d = r - nrm;
             if dry.is_none_or(|(_, v)| d < v) {
                 dry = Some((i, d));
@@ -657,8 +743,7 @@ impl Climate {
             }
         }
         let place = |i: usize| {
-            let r: f32 = (0..3).map(|k| self.rain_recent[k][i]).sum();
-            let nrm: f32 = (0..3).map(|k| self.normal_recent[k][i]).sum();
+            let (r, nrm) = sums(i);
             let (lat, lon) = self.cell_lat_lon[i];
             (lat, lon, 100.0 * r as f64 / (nrm as f64).max(1.0))
         };
@@ -719,8 +804,7 @@ impl Climate {
         let mut eps = vec![0.0; nc];
         let mut speed = vec![0.0; nc];
         for p in 0..nc {
-            let (u, v) = self.atmosphere.wind[p];
-            speed[p] = (u * u + v * v).sqrt() + crate::atmosphere::GUSTINESS;
+            speed[p] = self.atmosphere.exchange_speed(p);
             // Near-surface vapour pressure from the column humidity and
             // the air temperature at sea level.
             let e = self.atmosphere.relative_humidity(p)
@@ -743,12 +827,30 @@ impl Climate {
             .map(|r| r[month] as f64)
             .collect();
         let pe = &self.atmosphere.potential_evaporation;
-        for i in 0..self.n {
+        // All-sea cells as open water, from the sums kept ready.
+        for p in 0..nc {
+            let absorbed = self.plain_absorbed[p][month] * (1.0 - self.dimming[p]);
+            open[p] += self.plain_w[p];
+            ba[p] += AIR_SUNLIGHT_SHARE * absorbed;
+            sea_sun[p] += (1.0 - AIR_SUNLIGHT_SHARE) * absorbed;
+            sea_ot[p] += self.plain_ot[p];
+        }
+        let iced_sea = std::mem::take(&mut self.iced_sea_cells);
+        for &ii in self.mixed_cells.iter().chain(iced_sea.iter()) {
+            let i = ii as usize;
             let f = self.facts[i];
             let p = f.parent as usize;
             let w = f.weight;
             let sun = sun_month[f.sun_row as usize] * (1.0 - self.dimming[f.parent as usize]);
             let iced = self.sea_ice_m[i] > 0.0;
+            if self.is_plain_sea(i) {
+                // Iced over: take it back out of the open-water sums.
+                let absorbed = (1.0 - f.free_albedo) * sun * f.shares[2];
+                open[p] -= w;
+                ba[p] -= w * AIR_SUNLIGHT_SHARE * absorbed;
+                sea_sun[p] -= w * (1.0 - AIR_SUNLIGHT_SHARE) * absorbed;
+                sea_ot[p] -= w * self.overturning_heat[i];
+            }
             let (air_p, eps_p, speed_p) = (self.air[p], eps[p], speed[p]);
             for k in 0..3 {
                 let share = f.shares[k];
@@ -968,15 +1070,23 @@ impl Climate {
                 }
             };
         }
+        let mut iced_next = iced_sea;
+        iced_next.clear();
         for i in 0..self.n {
             let (idx, wts) = self.solver.blend(i);
-            let air_i: f64 = (0..7).map(|k| wts[k] * self.air[idx[k] as usize]).sum();
             let shares = self.facts[i].shares;
-            let sea_i = if shares[2] > 0.0 {
+            let sea_i: f64 = if shares[2] > 0.0 {
                 (0..7).map(|k| wts[k] * sea_fill[idx[k] as usize]).sum()
             } else {
-                air_i
+                0.0
             };
+            // Open water needs only its sea temperature.
+            if self.plain_sea[i] && self.sea_ice_m[i] <= 0.0 && sea_i >= SEA_FREEZING_C {
+                self.t[i] = sea_i;
+                continue;
+            }
+            let air_i: f64 = (0..7).map(|k| wts[k] * self.air[idx[k] as usize]).sum();
+            let sea_i = if shares[2] > 0.0 { sea_i } else { air_i };
             // (A cell's ground or ice-sheet temperature is only kept where
             // it has some; elsewhere it is never used.)
             if shares[0] > 0.0 {
@@ -1014,6 +1124,9 @@ impl Climate {
                 self.sea_ice_m[i] = HEAT_CAPACITY_SEA * (SEA_FREEZING_C - sea_i) / per_m;
                 self.t_seaice[i] = SEA_FREEZING_C;
             }
+            if self.sea_ice_m[i] > 0.0 && self.plain_sea[i] {
+                iced_next.push(i as u32);
+            }
             let sea_surface = if self.sea_ice_m[i] > 0.0 {
                 self.t_seaice[i]
             } else {
@@ -1036,6 +1149,7 @@ impl Climate {
         self.sea_by_month[month].clone_from(&self.sea_t);
         self.buf_c = alpha;
         self.buf_b = beta;
+        self.iced_sea_cells = iced_next;
     }
 
     /// Shares of a climate cell that are ground, ice sheet and sea.
@@ -1064,25 +1178,15 @@ impl Climate {
         let clock = std::time::Instant::now();
         self.water_month(month, dt, days);
         self.timing[2] += clock.elapsed().as_secs_f64();
+        let clock = std::time::Instant::now();
         // The El Niño-like anomaly was laid on the sea for this month only.
         for p in 0..self.sea_t.len() {
             self.sea_t[p] -= self.enso_offset[p];
-        }
-        self.rain_recent.rotate_left(1);
-        self.normal_recent.rotate_left(1);
-        for i in 0..self.n {
-            self.rain_recent[2][i] = self.precip_mm[i] as f32;
-            self.normal_recent[2][i] = self.normal_p[i][month];
         }
         if self.window.is_some_and(|(a, b)| (a..=b).contains(&year)) {
             self.window_enso_month(month);
         }
 
-        for i in 0..self.n {
-            self.this_year[i][month] = self.t[i] as f32;
-            self.this_year_p[i][month] = self.precip_mm[i] as f32;
-            self.this_year_snow[i][month] = self.snow_mm[i] as f32;
-        }
         if let Some((first, last)) = self.window {
             if (first..=last).contains(&year) {
                 let ext = self.sea_ice_extent_km2();
@@ -1097,8 +1201,11 @@ impl Climate {
                 }
             }
         }
+        self.timing[3] += clock.elapsed().as_secs_f64();
         if month == 11 {
+            let clock = std::time::Instant::now();
             self.finish_year(year);
+            self.timing[4] += clock.elapsed().as_secs_f64();
         }
     }
 
@@ -1143,7 +1250,11 @@ impl Climate {
             self.precip_mm[i] = fall;
             // Rain minus evaporation over the sea, m of water.
             self.fresh_m[i] += (fall - self.atmosphere.potential_evaporation_sea(p) * dt) / 1000.0;
+            // This month into the year's record.
+            self.this_year[month][i] = self.t[i] as f32;
+            self.this_year_p[month][i] = fall as f32;
             if self.land[i] <= 0.0 {
+                self.this_year_snow[month][i] = self.snow_mm[i] as f32;
                 continue;
             }
             let t_surface = self.t[i] - LAPSE_RATE * self.height[i];
@@ -1158,6 +1269,7 @@ impl Climate {
             let evap = (self.atmosphere.potential_evaporation[p] * dt * self.beta(i))
                 .min(self.soil_mm[i] + rain + melt);
             self.soil_mm[i] = (self.soil_mm[i] + rain + melt - evap).min(SOIL_CAPACITY_MM);
+            self.this_year_snow[month][i] = self.snow_mm[i] as f32;
         }
     }
 
@@ -1176,12 +1288,12 @@ impl Climate {
         let mut area = 0.0;
         for i in 0..self.n {
             for m in 0..12 {
-                self.normal[i][m] += weight * (self.this_year[i][m] - self.normal[i][m]);
-                self.normal_p[i][m] += weight * (self.this_year_p[i][m] - self.normal_p[i][m]);
+                self.normal[i][m] += weight * (self.this_year[m][i] - self.normal[i][m]);
+                self.normal_p[i][m] += weight * (self.this_year_p[m][i] - self.normal_p[i][m]);
                 self.normal_snow[i][m] +=
-                    weight * (self.this_year_snow[i][m] - self.normal_snow[i][m]);
+                    weight * (self.this_year_snow[m][i] - self.normal_snow[i][m]);
             }
-            let annual: f32 = self.this_year[i].iter().sum::<f32>() / 12.0;
+            let annual: f32 = (0..12).map(|m| self.this_year[m][i]).sum::<f32>() / 12.0;
             sum += (annual as f64 - LAPSE_RATE * self.height[i]) * self.area[i];
             area += self.area[i];
         }
@@ -1190,15 +1302,15 @@ impl Climate {
         let sea: Vec<f64> = (0..self.n).map(|i| self.sea_share(i)).collect();
         self.ocean.update(&sea);
         let year_s = 365.25 * 86_400.0;
-        let t_annual: Vec<f64> = self
-            .this_year
-            .iter()
-            .map(|r| r.iter().map(|&v| v as f64).sum::<f64>() / 12.0)
+        let t_annual: Vec<f64> = (0..self.n)
+            .map(|i| (0..12).map(|m| self.this_year[m][i] as f64).sum::<f64>() / 12.0)
             .collect();
-        let t_coldest: Vec<f64> = self
-            .this_year
-            .iter()
-            .map(|r| r.iter().cloned().fold(f32::MAX, f32::min) as f64)
+        let t_coldest: Vec<f64> = (0..self.n)
+            .map(|i| {
+                (0..12)
+                    .map(|m| self.this_year[m][i])
+                    .fold(f32::MAX, f32::min) as f64
+            })
             .collect();
         let fresh: Vec<f64> = self.fresh_m.iter().map(|v| v / year_s).collect();
         self.fresh_m.iter_mut().for_each(|v| *v = 0.0);
@@ -1207,6 +1319,7 @@ impl Climate {
         let mut heat = std::mem::take(&mut self.overturning_heat);
         self.ocean.overturning_heating(&mut heat, &sea);
         self.overturning_heat = heat;
+        self.rebuild_plain_overturning();
     }
 
     pub fn len(&self) -> usize {

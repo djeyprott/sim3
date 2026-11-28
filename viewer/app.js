@@ -381,6 +381,8 @@ function variabilityCheckHtml(d) {
   return `<h3>Eruptions and El Niño</h3><table>` +
     row(`World cooling the year after a Pinatubo-sized eruption (observed about ${v.pinatubo_observed_c} °C)`,
       v.pinatubo_cooling_c == null ? "–" : `${v.pinatubo_cooling_c.toFixed(2)} °C`, v.pinatubo_pass) +
+    `<tr><td>World cooling the year after a Tambora-sized eruption (tree rings ${v.tambora_tree_rings_c[0]}–${v.tambora_tree_rings_c[1]} °C; for information)</td>` +
+    `<td class="num">${v.tambora_cooling_c == null ? "–" : v.tambora_cooling_c.toFixed(2) + " °C"}</td><td class="num"></td></tr>` +
     row(`El Niño's typical size (observed ${v.enso_observed_size_c} °C, within 50%)`, `${v.enso_size_c.toFixed(2)} °C`,
       v.enso_size_pass) +
     row("El Niño cycle length (2–7 years)", v.enso_period_years == null ? "–" : `${v.enso_period_years.toFixed(1)} years`,

@@ -398,6 +398,10 @@ pub fn ocean_scores(
 /// the agreed pass range.
 pub const PINATUBO_OBSERVED_C: f64 = 0.4;
 pub const PASS_PINATUBO_C: (f64, f64) = (0.3, 0.5);
+/// Tree-ring estimate of the global cooling in 1816, the year after
+/// Tambora: about 0.4-0.5 °C (Raible et al. 2016; Schneider et al. 2017).
+/// Shown for information, not a pass mark (decided 25 Nov).
+pub const TAMBORA_TREE_RINGS_C: (f64, f64) = (0.4, 0.5);
 /// El Niño's rhythm: a cycle of 2-7 years (the agreed range; observed peak
 /// 3-5 years) and a typical size within 50% of the observed 0.9 °C.
 pub const PASS_ENSO_PERIOD_YEARS: (f64, f64) = (2.0, 7.0);
@@ -408,6 +412,8 @@ pub struct VariabilityScores {
     pub pinatubo_cooling_c: Option<f64>,
     pub pinatubo_observed_c: f64,
     pub pinatubo_pass: bool,
+    pub tambora_cooling_c: Option<f64>,
+    pub tambora_tree_rings_c: (f64, f64),
     pub enso_size_c: f64,
     pub enso_observed_size_c: f64,
     pub enso_size_pass: bool,
@@ -426,6 +432,7 @@ pub struct VariabilityScores {
 pub fn variability_scores(
     climate: &Climate,
     pinatubo_cooling_c: Option<f64>,
+    tambora_cooling_c: Option<f64>,
 ) -> Option<VariabilityScores> {
     let s: Vec<f64> = climate.window_enso.iter().map(|&v| v as f64).collect();
     if s.len() < 120 {
@@ -441,6 +448,8 @@ pub fn variability_scores(
         pinatubo_cooling_c,
         pinatubo_observed_c: PINATUBO_OBSERVED_C,
         pinatubo_pass: pinatubo_cooling_c.is_some_and(|c| (lo..=hi).contains(&c)),
+        tambora_cooling_c,
+        tambora_tree_rings_c: TAMBORA_TREE_RINGS_C,
         enso_size_c: size,
         enso_observed_size_c: observed,
         enso_size_pass: (size - observed).abs() <= PASS_ENSO_SIZE_RELATIVE * observed,

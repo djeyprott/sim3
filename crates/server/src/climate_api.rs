@@ -364,10 +364,9 @@ pub async fn get_check(State(shared): State<AppState>) -> Json<serde_json::Value
             &shared.world.map_grid,
         )
     })();
-    let variability = sim
-        .scenario
-        .comparison_window()
-        .and_then(|_| climate::check::variability_scores(&sim.climate, sim.pinatubo_check()));
+    let variability = sim.scenario.comparison_window().and_then(|_| {
+        climate::check::variability_scores(&sim.climate, sim.pinatubo_check(), sim.tambora_check())
+    });
     Json(serde_json::json!({
         "window": sim.scenario.comparison_window(),
         "scores": scores,

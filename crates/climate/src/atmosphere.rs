@@ -32,7 +32,7 @@
 //!
 //! The last two only once the rising air passes its condensation level.
 
-use crate::model::LAPSE_RATE;
+use crate::model::{AIR_SPECIFIC_HEAT, LAPSE_RATE, LATENT_HEAT_VAPOUR};
 use world::grid::{parent_map, to_lat_lon, Grid, Vec3, EARTH_RADIUS_M};
 
 /// Angular speed of the Earth's rotation, rad/s (sidereal day 86,164 s).
@@ -190,6 +190,14 @@ pub struct Atmosphere {
     pub carry_wind: Vec<(f64, f64)>,
     /// Wind above the surface layer (geostrophic + thermal), m/s.
     pub free_wind: Vec<(f64, f64)>,
+    /// Typical wind speed of passing storms near the surface, m/s: what the
+    /// monthly mean wind misses. Storms grow on the north-south
+    /// temperature contrast (baroclinic instability; Eady 1949), so their
+    /// strength is taken in proportion to the thermal wind it drives at the
+    /// vapour-carrying height: storm_speed = storminess × |thermal wind|.
+    pub storm_speed: Vec<f64>,
+    /// The proportion, tuned once against today's temperatures.
+    pub storminess: f64,
     /// Column water vapour, kg/m².
     pub vapour: Vec<f64>,
     /// Rain rate (kg/m²/s) per climate cell, from the last solve.
@@ -387,6 +395,8 @@ impl Atmosphere {
             carry_wind: vec![(0.0, 0.0); n],
             free_wind: vec![(0.0, 0.0); n],
             heat_adv: vec![0.0; m],
+            storm_speed: vec![0.0; n],
+            storminess: 0.0,
             surface_flow: vec![0.0; m],
             vapour: vec![10.0; n],
             precip: vec![0.0; fine.len()],
@@ -414,6 +424,14 @@ impl Atmosphere {
             radius2,
             raw_pressure: vec![0.0; n],
         }
+    }
+
+    /// Wind speed for exchanging heat and moisture with the surface, m/s:
+    /// the monthly mean wind and passing storms combined (their speeds add
+    /// in quadrature, as independent motions do), plus gustiness.
+    pub fn exchange_speed(&self, p: usize) -> f64 {
+        let (u, v) = self.wind[p];
+        (u * u + v * v + self.storm_speed[p].powi(2)).sqrt() + GUSTINESS
     }
 
     pub fn lat(&self, p: usize) -> f64 {
@@ -460,8 +478,9 @@ impl Atmosphere {
                 s / ww
             })
             .collect();
-        // The thermal equator (the warmest latitude, where the rain belt
-        // sits) is found per 10° of longitude, from the temperatures within
+        // The thermal equator (where the rain belt sits: the latitude of
+        // greatest moist energy, see below) is found per 10° of longitude,
+        // from the air within
         // 20° of longitude either side, so the belt can swing far over
         // continents (monsoons) and little over oceans. Kept within ±25°.
         const SECTORS: usize = 36;
@@ -477,9 +496,17 @@ impl Atmosphere {
             let b = (((lat + 25.0) / 2.0) as usize).min(tropic_bands - 1);
             let first = ((self.lon_deg[p] - HALF_WINDOW_DEG + 180.0) / 10.0 - 0.5).ceil() as i64;
             let last = ((self.lon_deg[p] + HALF_WINDOW_DEG + 180.0) / 10.0 - 0.5).floor() as i64;
+            // The rain belt follows the energy of the air near the surface,
+            // heat and moisture together (moist static energy, written as
+            // an equivalent temperature T + L q / c_p): monsoon troughs and
+            // the ITCZ sit near its maximum (Privé & Plumb 2007; Neelin &
+            // Held 1987), not simply where it is hottest.
+            let q = self.relative_humidity(p).min(1.0) * saturation_vapour_density(t_sea_level[p])
+                / AIR_DENSITY;
+            let te = t_sea_level[p] + LATENT_HEAT_VAPOUR / AIR_SPECIFIC_HEAT * q;
             for k in first..=last {
                 let k = k.rem_euclid(SECTORS as i64) as usize;
-                st[k][b] += t_sea_level[p] * self.area[p];
+                st[k][b] += te * self.area[p];
                 sw[k][b] += self.area[p];
             }
         }
@@ -630,6 +657,7 @@ impl Atmosphere {
                 surface_share * self.wind[p].1 + (1.0 - low_share) * free.1,
             );
             self.free_wind[p] = free;
+            self.storm_speed[p] = self.storminess * g.abs() * k * (tx * tx + ty * ty).sqrt();
         }
         // Velocity across each edge (positive outward), for the surface wind
         // (convergence) and the vapour-carrying wind. Each edge's speed is
@@ -690,7 +718,7 @@ impl Atmosphere {
         // Evaporation (kg/m²/s): ρ C_E (|U| + gust) q_sat (1 - RH), with
         // q_sat = ρ_v,sat / ρ_air.
         for p in 0..n {
-            let speed = (self.wind[p].0.powi(2) + self.wind[p].1.powi(2)).sqrt() + GUSTINESS;
+            let speed = self.exchange_speed(p);
             let rho_v = self.sat_density.at(t_surface[p]);
             // Over the sea the air just above the water stays near 80%
             // humid; over land it is as humid as the air column above

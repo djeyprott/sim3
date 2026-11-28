@@ -22,6 +22,8 @@ const ORBIT_UPDATE_YEARS: i64 = 100;
 /// Eruptions at least Pinatubo's size go into the Chronicle (smaller ones
 /// still dim the sky). Tg S.
 const CHRONICLE_ERUPTION_TGS: f64 = PINATUBO_TGS;
+/// Tambora's sulfur, Tg S (eVolv2k; Toohey & Sigl 2017).
+const TAMBORA_TGS: f64 = 28.1;
 /// A year is noticeably cold when the world's average is more than two
 /// standard deviations below the previous thirty years' (the usual test
 /// for an exceptional year); the cooling is put down to an eruption in the
@@ -44,6 +46,7 @@ pub struct Simulation {
     recent_eruptions: Vec<(EventId, i64, f64, bool)>,
     /// The Pinatubo test result, worked out once a check run has finished.
     pinatubo: std::sync::OnceLock<f64>,
+    tambora: std::sync::OnceLock<f64>,
 }
 
 impl Simulation {
@@ -76,6 +79,7 @@ impl Simulation {
             orbit_year: start,
             recent_eruptions: Vec::new(),
             pinatubo: std::sync::OnceLock::new(),
+            tambora: std::sync::OnceLock::new(),
         };
         sim.start_month();
         sim
@@ -127,14 +131,14 @@ impl Simulation {
         }
     }
 
-    /// How much a Pinatubo-sized eruption cools the world: the climate is
-    /// run on twice for two years from now, with and without one (9 Tg S
-    /// at 15°N, Pinatubo's latitude), and the world averages compared over
-    /// months 7-18 after it (the year after). Same random history in both.
-    pub fn pinatubo_response(&self) -> f64 {
+    /// How much an eruption of `sulfur_tgs` at latitude `lat` cools the
+    /// world: the climate is run on twice from now, with and without it,
+    /// and the world averages compared over months 7-18 after it (the year
+    /// after). Same random history in both.
+    pub fn eruption_response(&self, lat: f64, sulfur_tgs: f64) -> f64 {
         let mut with = self.climate.clone();
         let mut without = self.climate.clone();
-        with.volcanism.inject(15.0, PINATUBO_TGS);
+        with.volcanism.inject(lat, sulfur_tgs);
         let mut d = self.date();
         let co2 = co2_for(&self.world, self.scenario, d.year);
         let mut diff = 0.0;
@@ -163,10 +167,23 @@ impl Simulation {
         diff / 12.0
     }
 
-    /// The Pinatubo test, once a run with an end has finished.
+    /// The eruption tests, once a run with an end has finished: Pinatubo
+    /// (9 Tg S at 15°N) and Tambora (28 Tg S at 8°S; Toohey & Sigl 2017,
+    /// eVolv2k).
     pub fn pinatubo_check(&self) -> Option<f64> {
-        self.finished()
-            .then(|| *self.pinatubo.get_or_init(|| self.pinatubo_response()))
+        self.finished().then(|| {
+            *self
+                .pinatubo
+                .get_or_init(|| self.eruption_response(15.0, PINATUBO_TGS))
+        })
+    }
+
+    pub fn tambora_check(&self) -> Option<f64> {
+        self.finished().then(|| {
+            *self
+                .tambora
+                .get_or_init(|| self.eruption_response(-8.0, TAMBORA_TGS))
+        })
     }
 
     /// Puts this month's eruptions and El Niño years into the Chronicle.

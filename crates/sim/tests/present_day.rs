@@ -96,13 +96,21 @@ fn present_day_check() {
             if c.pass { "pass" } else { "MISS" }
         );
     }
-    let v = climate::check::variability_scores(&sim.climate, sim.pinatubo_check()).unwrap();
+    let v =
+        climate::check::variability_scores(&sim.climate, sim.pinatubo_check(), sim.tambora_check())
+            .unwrap();
     let pf = |b: bool| if b { "pass" } else { "MISS" };
     println!(
         "Pinatubo cooling next year: {:.2} °C (observed {:.1}) {}",
         v.pinatubo_cooling_c.unwrap_or(f64::NAN),
         v.pinatubo_observed_c,
         pf(v.pinatubo_pass)
+    );
+    println!(
+        "Tambora cooling next year: {:.2} °C (tree rings {:.1}-{:.1}), information only",
+        v.tambora_cooling_c.unwrap_or(f64::NAN),
+        v.tambora_tree_rings_c.0,
+        v.tambora_tree_rings_c.1
     );
     println!(
         "El Niño size {:.2} °C (observed {:.1}) {}; cycle {:.1} years {}",
@@ -267,14 +275,23 @@ fn tune() {
     // Coordinate search from the current values: try each value one step up
     // and down (both at once, on two threads), keep any improvement, and
     // halve the steps when nothing improves.
-    let get = |t: &Tuning, k: usize| [t.albedo_a0, t.albedo_a2, t.albedo_ice, t.diffusion][k];
+    let get = |t: &Tuning, k: usize| {
+        [
+            t.albedo_a0,
+            t.albedo_a2,
+            t.albedo_ice,
+            t.diffusion,
+            t.storminess,
+        ][k]
+    };
     let set = |t: &mut Tuning, k: usize, v: f64| match k {
         0 => t.albedo_a0 = v,
         1 => t.albedo_a2 = v,
         2 => t.albedo_ice = v,
-        _ => t.diffusion = v,
+        3 => t.diffusion = v,
+        _ => t.storminess = v,
     };
-    let mut steps = [0.02, 0.05, 0.08, 0.1];
+    let mut steps = [0.02, 0.05, 0.08, 0.1, 0.15];
     let mut current = climate::TUNED;
     let mut current_score = run(current).0;
     println!("start {current:?}: score {current_score:.2}");
@@ -366,7 +383,8 @@ fn profile_speed() {
         t.elapsed().as_secs_f64() * 1e3 / 240.0
     );
     let after = sim.climate.timing;
-    let [w, h, m] = [0, 1, 2].map(|k| (after[k] - before[k]) * 1e3 / 240.0);
+    let [w, h, m, b, y] = [0, 1, 2, 3, 4].map(|k| (after[k] - before[k]) * 1e3 / 240.0);
+    println!("  monthly bookkeeping {b:.2} ms, yearly wrap-up {y:.2} ms (per month)");
     println!(
         "moisture passes last month {}",
         sim.climate.atmosphere.moisture_sweeps
